@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tainted Canvas — Snapshot Serialization Repro</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; color: #1a1a1a; line-height: 1.5; }
+    header { background: #0a2540; color: #fff; padding: 28px 20px; }
+    header h1 { margin: 0 0 8px; font-size: 24px; }
+    header p { margin: 0; color: #adbdcc; }
+    main { padding: 20px; max-width: 880px; margin: 0 auto; }
+    canvas { display: block; border: 2px solid #635bff; border-radius: 6px; margin: 12px 0; max-width: 100%; }
+    .status { font-weight: 700; font-family: ui-monospace, monospace; font-size: 13px; }
+    .tainted { color: #b3261e; }
+    .clean { color: #146c2e; }
+    code { background: #f0f0f4; padding: 1px 5px; border-radius: 4px; }
+    footer { padding: 24px 20px; color: #555; border-top: 1px solid #eee; }
+    .spacer { height: 1400px; background: repeating-linear-gradient(#f6f9fc, #f6f9fc 39px, #fff 39px, #fff 79px); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Tainted Canvas — Snapshot Serialization Repro</h1>
+    <p>A page whose <code>&lt;canvas&gt;</code> elements taint themselves, so any DOM-snapshot serializer that calls <code>canvas.toDataURL()</code> fails deterministically.</p>
+  </header>
+
+  <main>
+    <h2>Above-the-fold tainted canvases</h2>
+    <p>
+      Each canvas draws a cross-origin image <strong>without</strong> the <code>crossorigin</code> attribute. That
+      taints the canvas regardless of the image host's CORS headers. The canvases are painted on load and continuously
+      repainted, and they sit at the top of the page — so a DOM-snapshot capture hits a tainted canvas
+      <strong>whether or not the page is scrolled</strong>.
+    </p>
+
+    <canvas id="c1" width="320" height="180" role="img" aria-label="Cross-origin image drawn to a canvas (1)"></canvas>
+    <p class="status" id="s1">canvas #c1: initializing…</p>
+
+    <canvas id="c2" width="320" height="180" role="img" aria-label="Cross-origin image drawn to a canvas (2)"></canvas>
+    <p class="status" id="s2">canvas #c2: initializing…</p>
+
+    <h2>What breaks, and why</h2>
+    <ul>
+      <li>A DOM-snapshot serializer walks every <code>&lt;canvas&gt;</code> and calls <code>canvas.toDataURL()</code> to inline the pixels.</li>
+      <li>A tainted canvas throws <code>SecurityError: Tainted canvases may not be exported</code>.</li>
+      <li>If the serializer's error handler assigns to the read-only <code>DOMException.message</code>, that throws a masking <code>TypeError: Cannot set property message … which has only a getter</code>, which can escape the serializer and abort the entire snapshot — not just the one canvas.</li>
+      <li>The safe behaviour is to catch the <code>SecurityError</code> and replace the canvas with an empty image (i.e. an <code>ignore-canvas-serialization-errors</code> path), so the rest of the snapshot still serializes.</li>
+    </ul>
+
+    <h2>Page content</h2>
+    <p>Ordinary content so an accessibility scan runs normally — only the snapshot/serialization step is affected.</p>
+    <button type="button">A focusable control</button>
+
+    <div class="spacer" aria-hidden="true"></div>
+
+    <h2>Bottom of page</h2>
+    <p>A third tainted canvas near the bottom, so scroll-to-bottom capture also encounters one (the top canvases already suffice).</p>
+    <canvas id="c3" width="320" height="180" role="img" aria-label="Cross-origin image drawn to a canvas (3)"></canvas>
+    <p class="status" id="s3">canvas #c3: initializing…</p>
+  </main>
+
+  <footer>Self-contained static reproduction · no build step · tainted-canvas snapshot serialization.</footer>
+
+  <script>
+    // Cross-origin image sources (fallback chain). crossOrigin is intentionally NOT set,
+    // so drawing ANY of them taints the canvas even if the host returns Access-Control-Allow-Origin.
+    var IMG_SOURCES = [
+      'https://picsum.photos/seed/taintedcanvas/320/180',
+      'https://avatars.githubusercontent.com/u/1?size=320',
+      'https://placehold.co/320x180/635bff/ffffff.png?text=cross-origin'
+    ];
+
+    function report(canvas, statusEl) {
+      try {
+        canvas.toDataURL();
+        statusEl.textContent = '#' + canvas.id + ': CLEAN — toDataURL succeeded (not yet tainted)';
+        statusEl.className = 'status clean';
+      } catch (e) {
+        statusEl.textContent = '#' + canvas.id + ': TAINTED ✓ — ' + e.name + ': ' + e.message;
+        statusEl.className = 'status tainted';
+      }
+    }
+
+    function taint(canvas, statusEl) {
+      var ctx = canvas.getContext('2d');
+      var i = 0;
+      (function tryNext() {
+        if (i >= IMG_SOURCES.length) { i = 0; }         // loop the fallback chain forever
+        var img = new Image();                           // no crossOrigin => taints on draw
+        img.referrerPolicy = 'no-referrer';
+        img.onload = function () {
+          (function paint() {
+            try { ctx.drawImage(img, 0, 0, canvas.width, canvas.height); } catch (e) {}
+            report(canvas, statusEl);                    // once drawn, canvas stays tainted forever
+            requestAnimationFrame(paint);
+          })();
+        };
+        img.onerror = function () { i++; setTimeout(tryNext, 300); };
+        img.src = IMG_SOURCES[i] + (IMG_SOURCES[i].indexOf('?') === -1 ? '?' : '&') + '_=' + Math.random();
+      })();
+    }
+
+    taint(document.getElementById('c1'), document.getElementById('s1'));
+    taint(document.getElementById('c2'), document.getElementById('s2'));
+    taint(document.getElementById('c3'), document.getElementById('s3'));
+  </script>
+</body>
+</html>
